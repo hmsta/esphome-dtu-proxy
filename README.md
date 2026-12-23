@@ -67,15 +67,6 @@ from GW-01 through GW-05 and requires DTU presence. The slave probes default
 to 5 seconds while absent and 60 seconds while present. Review the Python
 schemas in each component for additional diagnostics and readings.
 
-## Existing installations
-
-New boards use the ESPHome partition defaults. The optional
-`hoymiles_dtu_common.legacy_4mb_layout` flag is exclusively for previously
-migrated ESP32-C3 boards with the [matching partition table](components/hoymiles_dtu_common/legacy-4mb.csv).
-Those boards require `esp32.framework.advanced.enable_ota_rollback: false`
-and application-only OTA images of at most 1,310,720 bytes. The flag selects
-the build layout. It cannot convert a running board's partition table.
-
 Keep device YAML, keys, build directories and firmware images private.
 Pin the source to a reviewed commit or release and change the ref deliberately
 when upgrading. See [ESPHome external components](https://esphome.io/components/external_components/).
