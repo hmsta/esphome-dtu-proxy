@@ -1,0 +1,16 @@
+# Permit only the source tree and the public project files.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/components/
+/components/*
+!/components/hoymiles_dtu_common/
+!/components/hoymiles_dtu_gateway/
+!/components/hoymiles_dtu_proxy/
+/components/*/*
+!/components/*/__init__.py
+!/components/*/*.cpp
+!/components/*/*.h
+!/components/*/*.hpp
+!/components/hoymiles_dtu_common/legacy-4mb.csv
