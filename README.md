@@ -21,7 +21,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/hmsta/esphome-dtu-proxy.git
-      ref: v1.0.0
+      ref: v2.0.0
     refresh: never
     components: [hoymiles_dtu_common, hoymiles_dtu_gateway]
 
@@ -43,7 +43,7 @@ external_components:
   - source:
       type: git
       url: https://github.com/hmsta/esphome-dtu-proxy.git
-      ref: v1.0.0
+      ref: v2.0.0
     refresh: never
     components: [hoymiles_dtu_common, hoymiles_dtu_proxy]
 
@@ -70,3 +70,23 @@ schemas in each component for additional diagnostics and readings.
 Keep device YAML, keys, build directories and firmware images private.
 Pin the source to a reviewed commit or release and change the ref deliberately
 when upgrading. See [ESPHome external components](https://esphome.io/components/external_components/).
+
+## Updating a fleet
+
+Update every gateway first, then the proxy. Confirm each gateway is reachable
+and communicating before proceeding. Version 2 uses a fixed STATUS v3 payload
+with RSSI, the shared watchdog timeout and slave DTU presence. Older gateways
+can send a shorter status when master. Wi-Fi scanning and roaming belong to
+ESPHome.
+
+To keep high-frequency diagnostics such as cache generation off the Home
+Assistant API, set `internal: true` on those sensors. To show internal entities
+in the device web UI, set `include_internal: true` under `web_server`. This
+exposes all internal entities to web UI users.
+
+## Host tests
+
+On Linux with Python 3.10+ and g++ installed, run `python3 tests/loopback.py`
+from the repository root. The tests compile the coordinator and RS485 driver,
+simulate the UART and five gateways, and require a free TCP port 8812 on
+localhost. Allow about two minutes for the election and timeout tests.

@@ -14,3 +14,14 @@
 !/components/*/*.h
 !/components/*/*.hpp
 !/components/hoymiles_dtu_common/legacy-4mb.csv
+!/tests/
+/tests/*
+!/tests/host/
+/tests/host/*
+!/tests/client_emulator.py
+!/tests/meter_emulator.py
+!/tests/loopback.py
+!/tests/host/election.cpp
+!/tests/host/fleet_test.hpp
+!/tests/host/main.cpp
+!/tests/host/platform.h

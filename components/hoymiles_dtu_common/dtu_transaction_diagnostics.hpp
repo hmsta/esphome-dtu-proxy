@@ -94,7 +94,6 @@ enum class ProxySocketCloseReason : uint8_t {
   LIVENESS_TIMEOUT,
   TRANSACTION_FAILURE,
   RESYNC_FAILURE,
-  WIFI_SCAN_TIMEOUT,
   HANDSHAKE_SEND_FAILED,
   PROTOCOL_REJECTED,
 };
@@ -111,8 +110,6 @@ inline const char* proxy_socket_close_reason_name(ProxySocketCloseReason reason)
       return "transaction_failure";
     case ProxySocketCloseReason::RESYNC_FAILURE:
       return "resync_failure";
-    case ProxySocketCloseReason::WIFI_SCAN_TIMEOUT:
-      return "wifi_scan_timeout";
     case ProxySocketCloseReason::HANDSHAKE_SEND_FAILED:
       return "handshake_send_failed";
     case ProxySocketCloseReason::PROTOCOL_REJECTED:

@@ -9,13 +9,8 @@ void ClientCoordinator::liveness_task_trampoline(void* arg) {
 void ClientCoordinator::liveness_task() {
   while (true) {
     std::vector<int> expired_sockets;
-    dtu::ProxyClientScanGrant scan_grant;
-    dtu::ProxyClientScanGrant deferred_scans[app_config::kMaxClients] = {};
-    size_t deferred_scan_count = 0;
     bool roles_changed = false;
     bool transition_timed_out = false;
-    size_t expired_scans = 0;
-    dtu::ProxyExpiredClient expired_scan_clients[app_config::kMaxClients] = {};
     char missing_dtu_id[16] = {};
     char probation_released_ids[app_config::kMaxClients][16] = {};
     size_t probation_released_count = 0;
@@ -25,28 +20,6 @@ void ClientCoordinator::liveness_task() {
     const uint64_t now = now_ms();
     transition_timed_out =
         dtu::proxy_expire_network_transition(network_transition_, now);
-    for (const auto& client : clients_) {
-      if (client.role == dtu::ClientRole::MASTER && client.roaming_grace &&
-          now >= client.roaming_grace_deadline_ms) {
-        begin_master_recovery_locked(
-            client, now,
-            client.roaming_grace_deadline_ms +
-                app_config::kMasterLeaseSafetyMarginMs);
-      }
-      if (client.role == dtu::ClientRole::MASTER &&
-          client.wifi_scan_active && client.wifi_scan_deadline_ms != 0 &&
-          now >= client.wifi_scan_deadline_ms) {
-        begin_master_recovery_locked(client, now);
-      }
-    }
-    const size_t expired_roaming = expire_roaming_grace_locked(now);
-    expired_scans = dtu::proxy_expire_client_scans(
-        clients_, now, expired_scan_clients);
-    for (size_t i = 0; i < expired_scans && i < app_config::kMaxClients; ++i) {
-      if (expired_scan_clients[i].sock >= 0) {
-        expired_sockets.push_back(expired_scan_clients[i].sock);
-      }
-    }
     const bool transition_active =
         dtu::proxy_network_transition_active(network_transition_, now);
     if (!transition_active) {
@@ -90,29 +63,14 @@ void ClientCoordinator::liveness_task() {
         }
       }
     }
-    roles_changed = expired_roaming > 0 || !expired_sockets.empty() ||
+    roles_changed = !expired_sockets.empty() ||
                      missing_dtu_id[0] != 0 || probation_released_count > 0;
     if (!transition_active || roles_changed) {
       if (elect_master_locked()) roles_changed = true;
     }
-    const bool scan_control_blocked =
-        cache_io_active_locked() || transition_active ||
-        dtu::proxy_commit_recovery_blocks_client_scan(commit_recovery_);
-    if (scan_control_blocked) {
-      deferred_scan_count = dtu::proxy_defer_requested_client_scans(
-          clients_, deferred_scans);
-    } else {
-      dtu::proxy_grant_next_client_scan(
-          clients_, false, false, now, app_config::kClientScanLeaseMs,
-          scan_grant);
-    }
     xSemaphoreGive(sem(mutex_));
     if (transition_timed_out) {
       g_events.add("warn", "network", "proxy network transition grace expired");
-    }
-    if (expired_scans > 0) {
-      g_events.addf("warn", "network", "%u client Wi-Fi scan leases expired",
-                    static_cast<unsigned>(expired_scans));
     }
     if (missing_dtu_id[0]) {
       g_events.addf("warn", "client",
@@ -129,25 +87,6 @@ void ClientCoordinator::liveness_task() {
                     resync_queued_ids[i]);
     }
     for (int sock : expired_sockets) shutdown(sock, SHUT_RDWR);
-    for (size_t i = 0; i < deferred_scan_count; ++i) {
-      const auto& deferred = deferred_scans[i];
-      if (send_message(deferred.sock, dtu::MessageType::WIFI_SCAN_DEFERRED,
-                       deferred.sequence, 0, {},
-                       deferred.connection_epoch)) {
-        g_events.addf("info", "network", "deferred Wi-Fi scan for %s",
-                      deferred.gateway_id);
-      }
-    }
-    if (scan_grant.sock >= 0) {
-      if (send_message(scan_grant.sock, dtu::MessageType::WIFI_SCAN_GRANTED,
-                       scan_grant.sequence, 0, {},
-                       scan_grant.connection_epoch)) {
-        g_events.addf("info", "network", "granted Wi-Fi scan to %s",
-                      scan_grant.gateway_id);
-      } else {
-        shutdown(scan_grant.sock, SHUT_RDWR);
-      }
-    }
     if (roles_changed) broadcast_roles_snapshot();
     vTaskDelay(pdMS_TO_TICKS(500));
   }
@@ -200,28 +139,15 @@ bool ClientCoordinator::elect_master_locked() {
   return changed;
 }
 
-size_t ClientCoordinator::expire_roaming_grace_locked(uint64_t now) {
-  return dtu::proxy_expire_roaming_grace(clients_, now);
-}
-
-void ClientCoordinator::mark_client_inactive_locked(
-    ClientSlot& client, bool preserve_valid_roaming_grace, uint64_t now) {
-  dtu::proxy_mark_client_inactive(client, preserve_valid_roaming_grace, now);
-}
-
 void ClientCoordinator::begin_master_recovery_locked(
-    const ClientSlot& client, uint64_t now, uint64_t minimum_deadline_ms) {
-  if (client.role != dtu::ClientRole::MASTER || client.gateway_id[0] == 0 ||
-      (client.roaming_grace && now < client.roaming_grace_deadline_ms)) {
+    const ClientSlot& client, uint64_t now) {
+  if (client.role != dtu::ClientRole::MASTER || client.gateway_id[0] == 0) {
     return;
   }
-  const uint32_t watchdog_ms =
-      clamp_u32(client.reported_proxy_watchdog_ms, 3000, 60000);
   const uint64_t lease_reference_ms =
       client.last_proxy_tx_ms != 0 ? client.last_proxy_tx_ms : now;
-  uint64_t deadline_ms = lease_reference_ms + watchdog_ms +
+  const uint64_t deadline_ms = lease_reference_ms + dtu::kProxyWatchdogTimeoutMs +
                          app_config::kMasterLeaseSafetyMarginMs;
-  deadline_ms = std::max(deadline_ms, minimum_deadline_ms);
   dtu::proxy_begin_master_recovery_until(commit_recovery_, client.gateway_id,
                                          deadline_ms);
   last_commit_recovery_freeze_log_ms_ = 0;
@@ -249,7 +175,7 @@ void ClientCoordinator::expire_client_liveness_locked(
     uint64_t now, std::vector<int>& expired_sockets) {
   for (const auto& client : clients_) {
     if (client.role != dtu::ClientRole::MASTER || !client.connected ||
-        !client.healthy || client.wifi_scan_active ||
+        !client.healthy ||
         client.last_seen_ms == 0 || now < client.last_seen_ms ||
         now - client.last_seen_ms <= app_config::kClientLivenessTimeoutMs) {
       continue;

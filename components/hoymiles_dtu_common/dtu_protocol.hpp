@@ -28,11 +28,6 @@ enum class MessageType : uint8_t {
   LOCAL_REQUEST_REPORT = 0x60,
   STATUS = 0x61,
   EVENT = 0x62,
-  WIFI_ROAMING_START = 0x63,
-  WIFI_SCAN_REQUEST = 0x64,
-  WIFI_SCAN_GRANTED = 0x65,
-  WIFI_SCAN_COMPLETE = 0x66,
-  WIFI_SCAN_DEFERRED = 0x67,
   ERROR = 0x7e,
 };
 
@@ -109,23 +104,13 @@ bool parse_cache_payload(const std::vector<uint8_t>& payload,
                          bool& is_static,
                          uint32_t& validity_ms);
 
-// HELLO_ACK advertises optional STATUS v3 with a single byte. A gateway
-// keeps sending unmodified v2 to older proxies and while it is master.
+// Fixed STATUS v3. Only a slave can report presence for election.
 constexpr uint8_t kPresenceStatusVersion = 3;
-std::vector<uint8_t> make_wifi_status_payload(int8_t connected_rssi,
-                                               const int8_t* scan_rssi,
-                                               uint8_t scan_count,
-                                               uint32_t proxy_watchdog_timeout_ms = 0,
-                                               const bool* slave_present = nullptr);
-bool parse_wifi_status_payload(const std::vector<uint8_t>& payload,
-                               int8_t& connected_rssi,
-                               int8_t scan_rssi[3],
-                               uint8_t& scan_count,
-                               uint32_t* proxy_watchdog_timeout_ms = nullptr,
-                               uint8_t* status_version = nullptr,
-                               bool* slave_present = nullptr);
-std::vector<uint8_t> make_wifi_roaming_start_payload(uint16_t grace_seconds);
-bool parse_wifi_roaming_start_payload(const std::vector<uint8_t>& payload,
-                                      uint16_t& grace_seconds);
+struct GatewayStatus {
+  int8_t rssi{};  // Zero when no AP data is available.
+  bool slave_present{};
+};
+std::vector<uint8_t> make_status_payload(int8_t rssi, bool slave_present);
+bool parse_status_payload(const std::vector<uint8_t>& payload, GatewayStatus& status);
 
 }  // namespace dtu

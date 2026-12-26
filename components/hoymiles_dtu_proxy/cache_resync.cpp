@@ -14,7 +14,6 @@ void ClientCoordinator::resync_worker_task() {
     bool have_ticket = false;
     xSemaphoreTake(sem(mutex_), portMAX_DELAY);
     have_ticket = resync_queue_.pop(ticket);
-    resync_worker_active_ = have_ticket;
     xSemaphoreGive(sem(mutex_));
     if (!have_ticket) continue;
 
@@ -39,7 +38,7 @@ void ClientCoordinator::resync_worker_task() {
                  clients_[index].gateway_id);
         retry_ms = quarantine_client_locked(clients_[index], "resync failed",
                                              now_ms());
-        mark_client_inactive_locked(clients_[index], false, now_ms());
+        dtu::proxy_mark_client_inactive(clients_[index]);
         elect_master_locked();
         shutdown_socket = true;
       }
@@ -52,9 +51,6 @@ void ClientCoordinator::resync_worker_task() {
     }
 
     broadcast_roles_snapshot();
-    xSemaphoreTake(sem(mutex_), portMAX_DELAY);
-    resync_worker_active_ = false;
-    xSemaphoreGive(sem(mutex_));
   }
 }
 
@@ -94,7 +90,6 @@ bool ClientCoordinator::sync_cache_to_socket(int sock,
       return false;
     }
     if (dtu::proxy_network_transition_active(network_transition_, now_ms()) ||
-        client_scan_freeze_active_locked() ||
         !dtu::proxy_resync_can_start(cache_transaction_active_)) {
       xSemaphoreGive(sem(mutex_));
       const int64_t pause_started_us = esp_timer_get_time();
@@ -142,12 +137,11 @@ bool ClientCoordinator::sync_cache_to_socket(int sock,
             find_slot_by_connection_locked(sock, connection_epoch);
         const bool transition_active = dtu::proxy_network_transition_active(
             network_transition_, now_ms());
-        const bool scan_freeze_active = client_scan_freeze_active_locked();
         if (index < 0) {
           xSemaphoreGive(sem(mutex_));
           return false;
         }
-        if (!transition_active && !scan_freeze_active) {
+        if (!transition_active) {
           seq = ++sequence_number_;
           dtu::proxy_begin_single_cache_transaction(clients_[index], index, seq,
                                                     generation, target);
@@ -304,28 +298,4 @@ bool ClientCoordinator::queue_client_resync_locked(ClientSlot& client) {
   }
   if (resync_work_sem_ != nullptr) xSemaphoreGive(sem(resync_work_sem_));
   return true;
-}
-
-bool ClientCoordinator::cache_io_active_locked() const {
-  if (cache_transaction_active_ || resync_worker_active_ ||
-      resync_queue_.size() != 0) {
-    return true;
-  }
-  for (const auto& client : clients_) {
-    if (client.pending_sequence != 0 || client.wifi_scan_active ||
-        client.resyncing) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool ClientCoordinator::client_scan_freeze_active_locked() const {
-  for (const auto& client : clients_) {
-    if (client.connected && client.healthy &&
-        (client.wifi_scan_requested || client.wifi_scan_active)) {
-      return true;
-    }
-  }
-  return false;
 }

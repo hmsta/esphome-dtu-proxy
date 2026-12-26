@@ -478,16 +478,11 @@ bool ProxyConnection::send_status(int32_t& send_error) {
   const bool wifi_connected = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
   xSemaphoreTake(sem(mutex_), portMAX_DELAY);
   const uint64_t committed_generation = protocol_.last_commit_generation;
-  const bool report_presence = control_session_active_ && presence_status_enabled_ &&
-                               protocol_.role == dtu::ClientRole::SLAVE;
+  const bool report_presence = control_session_active_ && protocol_.role == dtu::ClientRole::SLAVE;
   const bool present = presence_.state(dtu::ClientRole::SLAVE) == dtu::DtuPresence::State::PRESENT;
   xSemaphoreGive(sem(mutex_));
-  const std::vector<uint8_t> payload =
-      wifi_connected
-          ? dtu::make_wifi_status_payload(
-                ap.rssi, nullptr, 0, dtu::kProxyWatchdogTimeoutMs,
-                report_presence ? &present : nullptr)
-          : std::vector<uint8_t>{};
+  const auto payload = dtu::make_status_payload(
+      wifi_connected ? ap.rssi : 0, report_presence && present);
   return send_message(dtu::MessageType::STATUS, 0, committed_generation, payload, &send_error);
 }
 
@@ -519,8 +514,6 @@ void ProxyConnection::handle_message(const dtu::Message& msg) {
     xSemaphoreTake(sem(mutex_), portMAX_DELAY);
     dtu::client_reset_session(protocol_, msg.header.session_id);
     committed_.clear();
-    presence_status_enabled_ = msg.payload.size() == 1 &&
-                               msg.payload[0] == dtu::kPresenceStatusVersion;
     control_session_active_ = true;
     last_proxy_rx_us_ = esp_timer_get_time();
     dtu::client_tcp_reconnect_backoff_reset(tcp_reconnect_backoff_);

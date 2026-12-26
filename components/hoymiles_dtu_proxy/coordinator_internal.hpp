@@ -19,10 +19,4 @@ inline SemaphoreHandle_t sem(void* mutex) {
   return static_cast<SemaphoreHandle_t>(mutex);
 }
 
-inline uint32_t clamp_u32(uint32_t value, uint32_t min_value, uint32_t max_value) {
-  if (value < min_value) return min_value;
-  if (value > max_value) return max_value;
-  return value;
-}
-
 }  // namespace coordinator_detail

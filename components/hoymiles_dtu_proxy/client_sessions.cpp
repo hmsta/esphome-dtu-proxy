@@ -326,19 +326,12 @@ bool ClientCoordinator::register_hello(int sock,
           clients_[index].transaction_quarantine, now_ms());
       elect_master_locked();
     }
-    clients_[index].reported_proxy_watchdog_ms =
-        dtu::kProxyWatchdogTimeoutMs;
     ++next_connection_epoch_;
     if (next_connection_epoch_ == 0) ++next_connection_epoch_;
     clients_[index].connection_epoch = next_connection_epoch_;
     connection_epoch = clients_[index].connection_epoch;
   }
   xSemaphoreGive(sem(mutex_));
-
-  if (index >= 0 && duplicate_sock >= 0) {
-    shutdown(duplicate_sock, SHUT_RDWR);
-    g_events.addf("info", "client", "replaced roaming socket for %s", gateway_id);
-  }
 
   if (index < 0) {
     if (duplicate_sock >= 0) {
@@ -371,7 +364,7 @@ bool ClientCoordinator::register_hello(int sock,
   if (find_slot_by_connection_locked(sock, connection_epoch) >= 0) {
     queued = resync_queue_.push({sock, connection_epoch});
     if (!queued) {
-      mark_client_inactive_locked(clients_[index], false, now_ms());
+      dtu::proxy_mark_client_inactive(clients_[index]);
       elect_master_locked();
     }
   }
@@ -399,7 +392,7 @@ void ClientCoordinator::mark_socket_closed(
   if (index >= 0) {
     snprintf(closed_id, sizeof(closed_id), "%s", clients_[index].gateway_id);
     begin_master_recovery_locked(clients_[index], now);
-    mark_client_inactive_locked(clients_[index], true, now);
+    dtu::proxy_mark_client_inactive(clients_[index]);
   }
   elect_master_locked();
   xSemaphoreGive(sem(mutex_));
@@ -546,6 +539,6 @@ int ClientCoordinator::find_slot_by_connection_locked(
 
 int ClientCoordinator::find_or_assign_slot_locked(int sock, const char* gateway_id,
                                                   int& duplicate_sock) {
-  return dtu::proxy_find_or_assign_slot(clients_, sock, gateway_id, now_ms(),
+  return dtu::proxy_find_or_assign_slot(clients_, sock, gateway_id,
                                         duplicate_sock);
 }

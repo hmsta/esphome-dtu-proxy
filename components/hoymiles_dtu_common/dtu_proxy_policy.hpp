@@ -54,8 +54,6 @@ enum class ProxyWaitStatus {
 
 enum class ProxyCommitGate {
   READY,
-  FREEZE_CLIENT_SCAN,
-  FREEZE_ROAMING_CLIENT,
   FREEZE_RESYNCING_CLIENT,
 };
 
@@ -560,11 +558,9 @@ inline bool proxy_resync_can_finish(uint64_t snapshot_generation,
 }
 
 template <typename Client>
-bool proxy_client_eligible(const Client& client, uint64_t now_ms) {
+bool proxy_client_eligible(const Client& client) {
   return client.healthy && client.cache_synchronized && !client.resyncing &&
-         !client.quarantined &&
-         (client.connected ||
-          (client.roaming_grace && now_ms < client.roaming_grace_deadline_ms));
+         !client.quarantined && client.connected;
 }
 
 // A positive slave STATUS renews a short lease, independent of cache ACKs.
@@ -579,7 +575,7 @@ void proxy_note_slave_presence(Client& client, bool present, uint64_t now_ms,
 
 template <typename Client>
 bool proxy_master_candidate_eligible(const Client& client, uint64_t now_ms) {
-  if (!proxy_client_eligible(client, now_ms)) return false;
+  if (!proxy_client_eligible(client)) return false;
   if (client.role == ClientRole::MASTER)
     return client.master_dtu_confirmed || client.master_probe_started_ms != 0;
   return client.connected && client.slave_present_until_ms > now_ms;
@@ -654,15 +650,6 @@ ProxyMasterDtuCheck proxy_check_master_dtu(Client& client, uint64_t now_ms,
       !client.healthy || client.resyncing || !client.cache_synchronized) {
     return ProxyMasterDtuCheck::NONE;
   }
-  if (client.roaming_grace) {
-    if (client.master_dtu_confirmed) {
-      client.last_local_request_ms = now_ms;
-    } else {
-      client.master_probe_started_ms = now_ms;
-    }
-    return ProxyMasterDtuCheck::NONE;
-  }
-
   if (!client.master_dtu_confirmed) {
     if (client.master_probe_started_ms == 0 ||
         now_ms < client.master_probe_started_ms) {
@@ -691,11 +678,7 @@ ProxyMasterDtuCheck proxy_check_master_dtu(Client& client, uint64_t now_ms,
 }
 
 template <typename Client>
-void proxy_mark_client_inactive(Client& client, bool preserve_valid_roaming_grace,
-                                uint64_t now_ms) {
-  const bool keep_roaming_grace = preserve_valid_roaming_grace &&
-                                  client.roaming_grace &&
-                                  now_ms < client.roaming_grace_deadline_ms;
+void proxy_mark_client_inactive(Client& client) {
   client.connected = false;
   client.ready = false;
   client.commit_ack = false;
@@ -703,44 +686,16 @@ void proxy_mark_client_inactive(Client& client, bool preserve_valid_roaming_grac
   client.resyncing = false;
   client.pending_sequence = 0;
   client.pending_generation = 0;
-  client.wifi_scan_requested = false;
-  client.wifi_scan_active = false;
-  client.wifi_scan_sequence = 0;
-  client.wifi_scan_deadline_ms = 0;
   client.sock = -1;
-  if (keep_roaming_grace) {
-    client.healthy = true;
-  } else {
-    client.healthy = false;
-    client.cache_synchronized = false;
-    client.committed_generation = 0;
-    client.roaming_grace = false;
-    client.roaming_grace_deadline_ms = 0;
-    client.slave_present_until_ms = 0;
-    client.master_dtu_confirmed = false;
-    client.master_probe_started_ms = 0;
-    client.last_local_request_ms = 0;
-    client.wifi_report_valid = false;
-    client.wifi_connected_rssi = 0;
-  }
-}
-
-template <typename Client, size_t ClientCount>
-size_t proxy_expire_roaming_grace(Client (&clients)[ClientCount],
-                                  uint64_t now_ms) {
-  size_t expired_count = 0;
-  for (auto& client : clients) {
-    if (!client.roaming_grace || now_ms < client.roaming_grace_deadline_ms) continue;
-    client.roaming_grace = false;
-    client.roaming_grace_deadline_ms = 0;
-    if (!client.connected) {
-      client.healthy = false;
-      client.cache_synchronized = false;
-      client.committed_generation = 0;
-    }
-    ++expired_count;
-  }
-  return expired_count;
+  client.healthy = false;
+  client.cache_synchronized = false;
+  client.committed_generation = 0;
+  client.slave_present_until_ms = 0;
+  client.master_dtu_confirmed = false;
+  client.master_probe_started_ms = 0;
+  client.last_local_request_ms = 0;
+  client.wifi_report_valid = false;
+  client.wifi_connected_rssi = 0;
 }
 
 template <typename Client, size_t ClientCount>
@@ -753,7 +708,7 @@ int proxy_find_slot_by_sock(const Client (&clients)[ClientCount], int sock) {
 
 template <typename Client, size_t ClientCount>
 int proxy_find_or_assign_slot(Client (&clients)[ClientCount], int sock,
-                              const char* gateway_id, uint64_t now_ms,
+                              const char* gateway_id,
                               int& duplicate_sock) {
   duplicate_sock = -1;
   if (!proxy_gateway_id_valid(gateway_id)) return -1;
@@ -761,11 +716,6 @@ int proxy_find_or_assign_slot(Client (&clients)[ClientCount], int sock,
     if (clients[i].gateway_id[0] &&
         proxy_gateway_id_equals(clients[i].gateway_id, gateway_id)) {
       if (clients[i].connected && clients[i].sock >= 0 && clients[i].sock != sock) {
-        if (clients[i].roaming_grace && now_ms < clients[i].roaming_grace_deadline_ms) {
-          duplicate_sock = clients[i].sock;
-          clients[i].sock = sock;
-          return int(i);
-        }
         duplicate_sock = clients[i].sock;
         return -1;
       }
@@ -775,9 +725,7 @@ int proxy_find_or_assign_slot(Client (&clients)[ClientCount], int sock,
   }
 
   for (size_t i = 0; i < ClientCount; ++i) {
-    const bool reserved_for_roaming =
-        clients[i].roaming_grace && now_ms < clients[i].roaming_grace_deadline_ms;
-    if (!clients[i].connected && !reserved_for_roaming) {
+    if (!clients[i].connected) {
       clients[i].quarantined = false;
       clients[i].transaction_quarantine = ProxyTransactionQuarantine{};
       proxy_copy_gateway_id(clients[i].gateway_id, gateway_id);
@@ -787,8 +735,6 @@ int proxy_find_or_assign_slot(Client (&clients)[ClientCount], int sock,
       clients[i].cache_synchronized = false;
       clients[i].committed_generation = 0;
       clients[i].resyncing = false;
-      clients[i].roaming_grace = false;
-      clients[i].roaming_grace_deadline_ms = 0;
       return int(i);
     }
   }
@@ -798,11 +744,6 @@ int proxy_find_or_assign_slot(Client (&clients)[ClientCount], int sock,
 template <typename Client>
 void proxy_start_client_resync(Client& client, int sock, const char* gateway_id,
                                uint64_t now_ms) {
-  const bool preserve_dtu_state =
-      client.roaming_grace && now_ms < client.roaming_grace_deadline_ms;
-  const bool master_dtu_confirmed = client.master_dtu_confirmed;
-  const uint64_t master_probe_started_ms = client.master_probe_started_ms;
-  const uint64_t last_local_request_ms = client.last_local_request_ms;
   proxy_copy_gateway_id(client.gateway_id, gateway_id);
   client.connected = true;
   client.healthy = true;
@@ -816,27 +757,12 @@ void proxy_start_client_resync(Client& client, int sock, const char* gateway_id,
   client.transaction_reject = false;
   client.pending_sequence = 0;
   client.pending_generation = 0;
-  client.roaming_grace = false;
-  client.roaming_grace_deadline_ms = 0;
-  client.wifi_scan_requested = false;
-  client.wifi_scan_active = false;
-  client.wifi_scan_sequence = 0;
-  client.wifi_scan_deadline_ms = 0;
-  if (!preserve_dtu_state) client.slave_present_until_ms = 0;
-  client.master_dtu_confirmed =
-      preserve_dtu_state ? master_dtu_confirmed : false;
-  client.master_probe_started_ms =
-      preserve_dtu_state
-          ? (master_dtu_confirmed ? master_probe_started_ms : now_ms)
-          : 0;
-  client.last_local_request_ms =
-      preserve_dtu_state
-          ? (master_dtu_confirmed ? now_ms : last_local_request_ms)
-          : 0;
-  if (!preserve_dtu_state) {
-    client.wifi_report_valid = false;
-    client.wifi_connected_rssi = 0;
-  }
+  client.slave_present_until_ms = 0;
+  client.master_dtu_confirmed = false;
+  client.master_probe_started_ms = 0;
+  client.last_local_request_ms = 0;
+  client.wifi_report_valid = false;
+  client.wifi_connected_rssi = 0;
 }
 
 template <typename Client>
@@ -850,14 +776,6 @@ void proxy_finish_client_resync(Client& client, uint64_t now_ms) {
   client.pending_generation = 0;
   client.healthy = true;
   client.last_seen_ms = now_ms;
-}
-
-template <typename Client>
-void proxy_start_roaming_grace(Client& client, uint64_t now_ms,
-                               uint64_t grace_ms) {
-  client.healthy = true;
-  client.roaming_grace = true;
-  client.roaming_grace_deadline_ms = now_ms + grace_ms;
 }
 
 template <typename Client, size_t PriorityCount>
@@ -913,7 +831,6 @@ template <typename Client, size_t ClientCount, size_t PriorityCount>
 int proxy_choose_master_index(Client (&clients)[ClientCount],
                               const char (&priority)[PriorityCount][kProxyGatewayIdLength],
                               uint64_t now_ms) {
-  proxy_expire_roaming_grace(clients, now_ms);
   int provisional_master = -1;
   for (size_t i = 0; i < ClientCount; ++i) {
     if (clients[i].role == ClientRole::MASTER &&
@@ -1076,7 +993,6 @@ size_t proxy_expire_client_liveness(Client (&clients)[ClientCount], uint64_t now
   size_t expired_count = 0;
   for (auto& client : clients) {
     if (!client.connected || !client.healthy) continue;
-    if (client.wifi_scan_active) continue;
     if (client.last_seen_ms == 0) continue;
     if (now_ms < client.last_seen_ms ||
         now_ms - client.last_seen_ms <= liveness_timeout_ms) {
@@ -1085,7 +1001,7 @@ size_t proxy_expire_client_liveness(Client (&clients)[ClientCount], uint64_t now
     const int sock = client.sock;
     char gateway_id[kProxyGatewayIdLength] = {};
     proxy_copy_gateway_id(gateway_id, client.gateway_id);
-    proxy_mark_client_inactive(client, true, now_ms);
+    proxy_mark_client_inactive(client);
     if (sock >= 0 && expired_count < ExpiredCapacity) {
       expired[expired_count].sock = sock;
       proxy_copy_gateway_id(expired[expired_count].gateway_id, gateway_id);
@@ -1096,30 +1012,8 @@ size_t proxy_expire_client_liveness(Client (&clients)[ClientCount], uint64_t now
 }
 
 template <typename Client, size_t ClientCount>
-ProxyCommitGateResult proxy_cache_commit_gate(Client (&clients)[ClientCount],
-                                              uint64_t now_ms) {
+ProxyCommitGateResult proxy_cache_commit_gate(const Client (&clients)[ClientCount]) {
   ProxyCommitGateResult result;
-  for (size_t i = 0; i < ClientCount; ++i) {
-    const auto& client = clients[i];
-    if (client.connected && client.healthy &&
-        (client.wifi_scan_requested || client.wifi_scan_active)) {
-      result.gate = ProxyCommitGate::FREEZE_CLIENT_SCAN;
-      result.index = int(i);
-      proxy_copy_gateway_id(result.gateway_id, client.gateway_id);
-      return result;
-    }
-  }
-  for (size_t i = 0; i < ClientCount; ++i) {
-    const auto& client = clients[i];
-    const bool roaming = client.roaming_grace &&
-                         now_ms < client.roaming_grace_deadline_ms;
-    if (roaming && (client.connected || client.role == ClientRole::MASTER)) {
-      result.gate = ProxyCommitGate::FREEZE_ROAMING_CLIENT;
-      result.index = int(i);
-      proxy_copy_gateway_id(result.gateway_id, client.gateway_id);
-      return result;
-    }
-  }
   for (size_t i = 0; i < ClientCount; ++i) {
     const auto& client = clients[i];
     if (client.connected && client.healthy && client.resyncing) {
@@ -1130,135 +1024,6 @@ ProxyCommitGateResult proxy_cache_commit_gate(Client (&clients)[ClientCount],
     }
   }
   return result;
-}
-
-struct ProxyClientScanGrant {
-  int index = -1;
-  int sock = -1;
-  uint64_t connection_epoch = 0;
-  uint64_t sequence = 0;
-  char gateway_id[kProxyGatewayIdLength] = {};
-};
-
-inline bool proxy_commit_recovery_blocks_client_scan(
-    const ProxyCommitRecovery& recovery) {
-  return recovery.active || recovery.restored_probe_guard_active;
-}
-
-template <typename Client, size_t ClientCount>
-bool proxy_client_scan_request_blocked(
-    const Client (&clients)[ClientCount], bool cache_io_active,
-    bool network_transition_active, const ProxyCommitRecovery& recovery) {
-  if (cache_io_active || network_transition_active ||
-      proxy_commit_recovery_blocks_client_scan(recovery)) {
-    return true;
-  }
-  for (const auto& client : clients) {
-    if (client.connected && client.healthy &&
-        (client.wifi_scan_requested || client.wifi_scan_active)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-template <typename Client, size_t ClientCount, size_t NoticeCapacity>
-size_t proxy_defer_requested_client_scans(
-    Client (&clients)[ClientCount],
-    ProxyClientScanGrant (&notices)[NoticeCapacity]) {
-  size_t notice_count = 0;
-  for (size_t i = 0; i < ClientCount; ++i) {
-    auto& client = clients[i];
-    if (!client.wifi_scan_requested || client.wifi_scan_active) continue;
-    if (client.connected && client.healthy && client.sock >= 0 &&
-        client.wifi_scan_sequence != 0 && notice_count < NoticeCapacity) {
-      auto& notice = notices[notice_count++];
-      notice.index = static_cast<int>(i);
-      notice.sock = client.sock;
-      notice.connection_epoch = client.connection_epoch;
-      notice.sequence = client.wifi_scan_sequence;
-      proxy_copy_gateway_id(notice.gateway_id, client.gateway_id);
-    }
-    client.wifi_scan_requested = false;
-    client.wifi_scan_sequence = 0;
-    client.wifi_scan_deadline_ms = 0;
-  }
-  return notice_count;
-}
-
-template <typename Client, size_t ClientCount>
-bool proxy_grant_next_client_scan(Client (&clients)[ClientCount],
-                                  bool cache_io_active,
-                                  bool network_transition_active,
-                                  uint64_t now_ms, uint32_t lease_ms,
-                                  ProxyClientScanGrant& grant) {
-  grant = {};
-  if (cache_io_active || network_transition_active) return false;
-  for (const auto& client : clients) {
-    if (client.connected && client.healthy && client.wifi_scan_active) {
-      return false;
-    }
-  }
-  for (size_t i = 0; i < ClientCount; ++i) {
-    auto& client = clients[i];
-    if (!client.connected || !client.healthy || !client.wifi_scan_requested ||
-        client.sock < 0 || client.wifi_scan_sequence == 0) {
-      continue;
-    }
-    client.wifi_scan_requested = false;
-    client.wifi_scan_active = true;
-    client.wifi_scan_deadline_ms = now_ms + lease_ms;
-    grant.index = int(i);
-    grant.sock = client.sock;
-    grant.connection_epoch = client.connection_epoch;
-    grant.sequence = client.wifi_scan_sequence;
-    proxy_copy_gateway_id(grant.gateway_id, client.gateway_id);
-    return true;
-  }
-  return false;
-}
-
-template <typename Client>
-bool proxy_complete_client_scan(Client& client, uint64_t sequence,
-                                uint64_t now_ms) {
-  if (sequence == 0 || client.wifi_scan_sequence != sequence) return false;
-  client.wifi_scan_requested = false;
-  client.wifi_scan_active = false;
-  client.wifi_scan_sequence = 0;
-  client.wifi_scan_deadline_ms = 0;
-  client.last_seen_ms = now_ms;
-  return true;
-}
-
-template <typename Client, size_t ClientCount, size_t ExpiredCapacity>
-size_t proxy_expire_client_scans(
-    Client (&clients)[ClientCount], uint64_t now_ms,
-    ProxyExpiredClient (&expired_clients)[ExpiredCapacity]) {
-  size_t expired = 0;
-  for (auto& client : clients) {
-    if ((!client.wifi_scan_requested && !client.wifi_scan_active) ||
-        client.wifi_scan_deadline_ms == 0 ||
-        now_ms < client.wifi_scan_deadline_ms) {
-      continue;
-    }
-    const int sock = client.sock;
-    char gateway_id[kProxyGatewayIdLength] = {};
-    proxy_copy_gateway_id(gateway_id, client.gateway_id);
-    proxy_mark_client_inactive(client, false, now_ms);
-    if (sock >= 0 && expired < ExpiredCapacity) {
-      expired_clients[expired].sock = sock;
-      proxy_copy_gateway_id(expired_clients[expired].gateway_id, gateway_id);
-    }
-    ++expired;
-  }
-  return expired;
-}
-
-template <typename Client, size_t ClientCount>
-size_t proxy_expire_client_scans(Client (&clients)[ClientCount],
-                                 uint64_t now_ms) {
-  ProxyExpiredClient expired[ClientCount] = {};
-  return proxy_expire_client_scans(clients, now_ms, expired);
 }
 
 template <typename Client, size_t ClientCount, size_t TargetCapacity>
@@ -1275,8 +1040,7 @@ size_t proxy_begin_cache_transaction(Client (&clients)[ClientCount],
     client.pending_generation = 0;
     if (client.connected && client.healthy && client.cache_synchronized &&
         !client.quarantined &&
-        !client.resyncing && !client.wifi_scan_requested &&
-        !client.wifi_scan_active && client.sock >= 0) {
+        !client.resyncing && client.sock >= 0) {
       client.pending_sequence = sequence;
       client.pending_generation = generation;
       if (target_count < TargetCapacity) {
@@ -1363,7 +1127,7 @@ ProxyWaitStatus proxy_commit_wait_status(Client* clients,
 template <typename Client>
 size_t proxy_apply_prepare_failure(Client* clients,
                                    const ProxyTransactionTarget* targets,
-                                   size_t target_count, uint64_t now_ms,
+                                   size_t target_count,
                                    int* shutdown_socks,
                                    size_t shutdown_capacity) {
   size_t shutdown_count = 0;
@@ -1380,10 +1144,7 @@ size_t proxy_apply_prepare_failure(Client* clients,
       if (client.connected && client.sock >= 0 && shutdown_count < shutdown_capacity) {
         shutdown_socks[shutdown_count++] = client.sock;
       }
-      const bool preserve_roaming = client.role == ClientRole::MASTER &&
-                                    client.roaming_grace &&
-                                    now_ms < client.roaming_grace_deadline_ms;
-      proxy_mark_client_inactive(client, preserve_roaming, now_ms);
+      proxy_mark_client_inactive(client);
     } else {
       client.ready = false;
       client.commit_ack = false;
@@ -1398,7 +1159,7 @@ size_t proxy_apply_prepare_failure(Client* clients,
 template <typename Client>
 size_t proxy_apply_prepare_timeout(Client* clients,
                                    const ProxyTransactionTarget* targets,
-                                   size_t target_count, uint64_t now_ms,
+                                   size_t target_count,
                                    int* shutdown_socks,
                                    size_t shutdown_capacity) {
   size_t shutdown_count = 0;
@@ -1414,7 +1175,7 @@ size_t proxy_apply_prepare_timeout(Client* clients,
           shutdown_count < shutdown_capacity) {
         shutdown_socks[shutdown_count++] = client.sock;
       }
-      proxy_mark_client_inactive(client, false, now_ms);
+      proxy_mark_client_inactive(client);
     } else {
       client.ready = false;
       client.commit_ack = false;
@@ -1429,7 +1190,7 @@ size_t proxy_apply_prepare_timeout(Client* clients,
 template <typename Client>
 size_t proxy_apply_commit_failure(Client* clients,
                                   const ProxyTransactionTarget* targets,
-                                  size_t target_count, uint64_t now_ms,
+                                  size_t target_count,
                                   int* shutdown_socks,
                                   size_t shutdown_capacity) {
   size_t shutdown_count = 0;
@@ -1439,10 +1200,7 @@ size_t proxy_apply_commit_failure(Client* clients,
     if (client.connected && client.sock == target.sock &&
         client.connection_epoch == target.connection_epoch) {
       if (shutdown_count < shutdown_capacity) shutdown_socks[shutdown_count++] = client.sock;
-      const bool preserve_roaming = client.role == ClientRole::MASTER &&
-                                    client.roaming_grace &&
-                                    now_ms < client.roaming_grace_deadline_ms;
-      proxy_mark_client_inactive(client, preserve_roaming, now_ms);
+      proxy_mark_client_inactive(client);
     }
   }
   return shutdown_count;
@@ -1451,7 +1209,7 @@ size_t proxy_apply_commit_failure(Client* clients,
 template <typename Client>
 size_t proxy_apply_selective_commit_result(
     Client* clients, const ProxyTransactionTarget* targets,
-    size_t target_count, uint64_t now_ms, int* shutdown_socks,
+    size_t target_count, int* shutdown_socks,
     size_t shutdown_capacity) {
   size_t shutdown_count = 0;
   for (size_t i = 0; i < target_count; ++i) {
@@ -1475,7 +1233,7 @@ size_t proxy_apply_selective_commit_result(
         shutdown_count < shutdown_capacity) {
       shutdown_socks[shutdown_count++] = client.sock;
     }
-    proxy_mark_client_inactive(client, false, now_ms);
+    proxy_mark_client_inactive(client);
   }
   return shutdown_count;
 }

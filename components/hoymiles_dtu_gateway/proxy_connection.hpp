@@ -70,7 +70,6 @@ class ProxyConnection {
   const char* const gateway_id_;
   const char* const proxy_host_;
   const uint16_t proxy_port_;
-  bool presence_status_enabled_ = false;
   bool control_session_active_ = false;
   bool network_ready_ = false;
   int64_t last_proxy_rx_us_ = 0;

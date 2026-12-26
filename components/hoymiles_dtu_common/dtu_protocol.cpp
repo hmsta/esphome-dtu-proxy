@@ -1,5 +1,5 @@
 #include "dtu_protocol.hpp"
-
+#include "dtu_timing.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -224,80 +224,27 @@ bool parse_cache_payload(const std::vector<uint8_t>& payload,
 }
 
 
-std::vector<uint8_t> make_wifi_status_payload(int8_t connected_rssi,
-                                               const int8_t* scan_rssi,
-                                               uint8_t scan_count,
-                                               uint32_t proxy_watchdog_timeout_ms,
-                                               const bool* slave_present) {
+std::vector<uint8_t> make_status_payload(int8_t rssi, bool slave_present) {
+  // The fixed wire layout allows gateways to be upgraded before the proxy.
   std::vector<uint8_t> payload;
-  payload.reserve(11);
-  if (scan_count > 3) scan_count = 3;
-  payload.push_back(proxy_watchdog_timeout_ms == 0 ? 1 : 2);
-  payload.push_back(static_cast<uint8_t>(connected_rssi));
-  payload.push_back(scan_count);
-  for (uint8_t i = 0; i < scan_count; ++i) {
-    payload.push_back(static_cast<uint8_t>(scan_rssi[i]));
-  }
-  if (proxy_watchdog_timeout_ms != 0) {
-    append_u32_be(payload, proxy_watchdog_timeout_ms);
-    if (slave_present != nullptr) {
-      payload[0] = kPresenceStatusVersion;
-      payload.push_back(*slave_present ? 1 : 0);
-    }
-  }
+  payload.reserve(8);
+  payload.push_back(kPresenceStatusVersion);
+  payload.push_back(static_cast<uint8_t>(rssi));
+  payload.push_back(0);  // Reserved.
+  append_u32_be(payload, kProxyWatchdogTimeoutMs);
+  payload.push_back(slave_present ? 1 : 0);
   return payload;
 }
 
-bool parse_wifi_status_payload(const std::vector<uint8_t>& payload,
-                               int8_t& connected_rssi,
-                               int8_t scan_rssi[3],
-                               uint8_t& scan_count,
-                               uint32_t* proxy_watchdog_timeout_ms,
-                               uint8_t* status_version,
-                               bool* slave_present) {
-  scan_count = 0;
-  scan_rssi[0] = scan_rssi[1] = scan_rssi[2] = 0;
-  if (proxy_watchdog_timeout_ms != nullptr) *proxy_watchdog_timeout_ms = 0;
-  if (status_version != nullptr) *status_version = 0;
-  if (slave_present != nullptr) *slave_present = false;
-  if (payload.size() < 3) return false;
-  const uint8_t version = payload[0];
-  const bool presence = version == kPresenceStatusVersion;
-  if (version != 1 && version != 2 && !presence) return false;
-  scan_count = payload[2];
-  const size_t expected_size = 3 + scan_count + (version >= 2 ? 4 : 0) + presence;
-  if (scan_count > 3 || payload.size() != expected_size) return false;
-  if (presence) {
-    if (payload.back() > 1) return false;
-    if (slave_present != nullptr) *slave_present = payload.back() != 0;
+bool parse_status_payload(const std::vector<uint8_t>& payload, GatewayStatus& status) {
+  if (payload.size() != 8 || payload[0] != kPresenceStatusVersion ||
+      payload[2] != 0 || read_u32_raw_be(payload.data() + 3) != kProxyWatchdogTimeoutMs ||
+      payload[7] > 1) {
+    return false;
   }
-  connected_rssi = static_cast<int8_t>(payload[1]);
-  for (uint8_t i = 0; i < scan_count; ++i) {
-    scan_rssi[i] = static_cast<int8_t>(payload[3 + i]);
-  }
-  if (version >= 2 && proxy_watchdog_timeout_ms != nullptr) {
-    const size_t offset = 3 + scan_count;
-    if (!read_u32_be(payload.data(), payload.size(), offset,
-                     *proxy_watchdog_timeout_ms)) {
-      return false;
-    }
-  }
-  if (status_version != nullptr) *status_version = version;
+  status.rssi = static_cast<int8_t>(payload[1]);
+  status.slave_present = payload[7] != 0;
   return true;
-}
-
-
-std::vector<uint8_t> make_wifi_roaming_start_payload(uint16_t grace_seconds) {
-  std::vector<uint8_t> payload;
-  payload.reserve(2);
-  append_u16_be(payload, grace_seconds);
-  return payload;
-}
-
-bool parse_wifi_roaming_start_payload(const std::vector<uint8_t>& payload,
-                                      uint16_t& grace_seconds) {
-  return read_u16_be(payload.data(), payload.size(), 0, grace_seconds) &&
-         payload.size() == 2;
 }
 
 }  // namespace dtu

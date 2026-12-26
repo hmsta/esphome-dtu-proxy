@@ -22,6 +22,10 @@ bool should_learn_master_request(const dtu::ModbusRequest& request,
 }  // namespace
 
 void ClientCoordinator::handle_message(int sock, const dtu::Message& msg) {
+  // Invalid status must not renew liveness, acknowledge a cache or authorize election.
+  dtu::GatewayStatus status{};
+  if (msg.header.type == dtu::MessageType::STATUS &&
+      !dtu::parse_status_payload(msg.payload, status)) return;
   bool session_ok = false;
   char ignored_ready_gateway[16] = {};
   dtu::ReadyDiagnosticResult ignored_ready_result =
@@ -199,15 +203,6 @@ void ClientCoordinator::handle_message(int sock, const dtu::Message& msg) {
       }
     }
   } else if (msg.header.type == dtu::MessageType::STATUS) {
-    int8_t connected_rssi = 0;
-    int8_t scan_rssi[3] = {};
-    uint8_t scan_count = 0;
-    uint32_t reported_watchdog_ms = 0;
-    uint8_t status_version = 0;
-    bool slave_present = false;
-    const bool has_wifi = dtu::parse_wifi_status_payload(
-        msg.payload, connected_rssi, scan_rssi, scan_count,
-        &reported_watchdog_ms, &status_version, &slave_present);
     bool send_heartbeat = false;
     dtu::ClientRole heartbeat_role = dtu::ClientRole::UNKNOWN;
     uint64_t heartbeat_generation = 0;
@@ -232,126 +227,17 @@ void ClientCoordinator::handle_message(int sock, const dtu::Message& msg) {
       heartbeat_generation = cache_generation_;
       heartbeat_connection_epoch = clients_[index].connection_epoch;
       send_heartbeat = true;
-      if (has_wifi) {
-        if (status_version == dtu::kPresenceStatusVersion) {
-          dtu::proxy_note_slave_presence(clients_[index], slave_present, received_ms,
-                                         app_config::kClientLivenessTimeoutMs);
-        }
-        if (reported_watchdog_ms != 0) {
-          clients_[index].reported_proxy_watchdog_ms =
-              clamp_u32(reported_watchdog_ms, 3000, 60000);
-        }
+      dtu::proxy_note_slave_presence(clients_[index], status.slave_present, received_ms,
+                                     app_config::kClientLivenessTimeoutMs);
+      if (status.rssi != 0) {
         clients_[index].wifi_report_valid = true;
-        clients_[index].wifi_connected_rssi = connected_rssi;
+        clients_[index].wifi_connected_rssi = status.rssi;
       }
     }
     xSemaphoreGive(sem(mutex_));
     if (send_heartbeat) {
       send_message(sock, dtu::MessageType::ROLE_SET, 0, heartbeat_generation,
                    dtu::make_role_payload(heartbeat_role), heartbeat_connection_epoch);
-    }
-  } else if (msg.header.type == dtu::MessageType::WIFI_ROAMING_START) {
-    uint16_t grace_seconds = 0;
-    if (!dtu::parse_wifi_roaming_start_payload(msg.payload, grace_seconds)) return;
-    grace_seconds = static_cast<uint16_t>(clamp_u32(grace_seconds, 5, 60));
-    char gateway_id[16] = {};
-    xSemaphoreTake(sem(mutex_), portMAX_DELAY);
-    index = find_slot_by_sock_locked(sock);
-    if (index >= 0) {
-      dtu::proxy_start_roaming_grace(clients_[index], now_ms(),
-                                     uint64_t(grace_seconds) * 1000ULL);
-      snprintf(gateway_id, sizeof(gateway_id), "%s", clients_[index].gateway_id);
-    }
-    xSemaphoreGive(sem(mutex_));
-    if (gateway_id[0]) {
-      g_events.addf("info", "client", "%s planned wifi roam grace %us",
-                    gateway_id, static_cast<unsigned>(grace_seconds));
-    }
-  } else if (msg.header.type == dtu::MessageType::WIFI_SCAN_REQUEST) {
-    if (!msg.payload.empty() || msg.header.sequence_number == 0) return;
-    bool resend_grant = false;
-    bool defer_scan = false;
-    bool queued_scan = false;
-    uint64_t grant_connection_epoch = 0;
-    char gateway_id[16] = {};
-    xSemaphoreTake(sem(mutex_), portMAX_DELAY);
-    index = find_slot_by_sock_locked(sock);
-    if (index >= 0) {
-      auto& client = clients_[index];
-      if (client.wifi_scan_active) {
-        resend_grant =
-            client.wifi_scan_sequence == msg.header.sequence_number;
-        defer_scan = !resend_grant;
-      } else if (client.wifi_scan_requested &&
-                 client.wifi_scan_sequence == msg.header.sequence_number) {
-        queued_scan = true;
-      } else if (dtu::proxy_client_scan_request_blocked(
-                     clients_, cache_io_active_locked(),
-                     dtu::proxy_network_transition_active(network_transition_,
-                                                          now_ms()),
-                     commit_recovery_)) {
-        defer_scan = true;
-      } else {
-        client.wifi_scan_requested = true;
-        client.wifi_scan_sequence = msg.header.sequence_number;
-        client.wifi_scan_deadline_ms =
-            now_ms() + app_config::kClientScanRequestTimeoutMs;
-        queued_scan = true;
-      }
-      grant_connection_epoch = client.connection_epoch;
-      snprintf(gateway_id, sizeof(gateway_id), "%s", client.gateway_id);
-    }
-    xSemaphoreGive(sem(mutex_));
-    if (resend_grant) {
-      send_message(sock, dtu::MessageType::WIFI_SCAN_GRANTED,
-                   msg.header.sequence_number, 0, {}, grant_connection_epoch);
-    } else if (defer_scan) {
-      send_message(sock, dtu::MessageType::WIFI_SCAN_DEFERRED,
-                   msg.header.sequence_number, 0, {}, grant_connection_epoch);
-    } else if (queued_scan && gateway_id[0]) {
-      g_events.addf("info", "network", "Wi-Fi scan requested by %s",
-                    gateway_id);
-    }
-  } else if (msg.header.type == dtu::MessageType::WIFI_SCAN_COMPLETE) {
-    if (!msg.payload.empty() || msg.header.sequence_number == 0) return;
-    char gateway_id[16] = {};
-    bool completed = false;
-    bool resync_queued = false;
-    bool close_client = false;
-    xSemaphoreTake(sem(mutex_), portMAX_DELAY);
-    index = find_slot_by_sock_locked(sock);
-    if (index >= 0) {
-      completed = dtu::proxy_complete_client_scan(
-          clients_[index], msg.header.sequence_number, now_ms());
-      if (completed) {
-        snprintf(gateway_id, sizeof(gateway_id), "%s",
-                 clients_[index].gateway_id);
-        if (!clients_[index].cache_synchronized) {
-          if (clients_[index].committed_generation == cache_generation_) {
-            clients_[index].cache_synchronized = true;
-          } else {
-            resync_queued = queue_client_resync_locked(clients_[index]);
-            close_client = !resync_queued;
-            if (close_client) {
-              snprintf(clients_[index].quarantine_reason,
-                       sizeof(clients_[index].quarantine_reason), "%s",
-                       "scan resync queue full");
-              clients_[index].quarantined = true;
-              mark_client_inactive_locked(clients_[index], false, now_ms());
-            }
-          }
-        }
-      }
-    }
-    xSemaphoreGive(sem(mutex_));
-    if (completed) {
-      g_events.addf("info", "network", "Wi-Fi scan completed by %s",
-                    gateway_id);
-      if (resync_queued) {
-        g_events.addf("info", "client",
-                      "registered %s for post-scan cache resync", gateway_id);
-      }
-      if (close_client) shutdown(sock, SHUT_RDWR);
     }
   }
 }

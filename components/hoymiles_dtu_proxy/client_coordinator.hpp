@@ -63,21 +63,13 @@ class ClientCoordinator {
     dtu::ClientRole role = dtu::ClientRole::UNKNOWN;
     uint64_t last_seen_ms = 0;
     uint64_t last_proxy_tx_ms = 0;
-    uint32_t reported_proxy_watchdog_ms =
-        dtu::kProxyWatchdogTimeoutMs;
     uint64_t master_attempts = 0;
     bool wifi_report_valid = false;
     int8_t wifi_connected_rssi = 0;
-    bool roaming_grace = false;
-    uint64_t roaming_grace_deadline_ms = 0;
     uint64_t slave_present_until_ms = 0;
     bool master_dtu_confirmed = false;
     uint64_t master_probe_started_ms = 0;
     uint64_t last_local_request_ms = 0;
-    bool wifi_scan_requested = false;
-    bool wifi_scan_active = false;
-    uint64_t wifi_scan_sequence = 0;
-    uint64_t wifi_scan_deadline_ms = 0;
   };
 
   static void tcp_server_task_trampoline(void* arg);
@@ -94,12 +86,8 @@ class ClientCoordinator {
       int sock, dtu::ProxySocketCloseReason reason,
       int32_t error = 0);
   bool elect_master_locked();
-  size_t expire_roaming_grace_locked(uint64_t now);
   void expire_client_liveness_locked(uint64_t now, std::vector<int>& expired_sockets);
-  void mark_client_inactive_locked(ClientSlot& client, bool preserve_valid_roaming_grace,
-                                   uint64_t now);
-  void begin_master_recovery_locked(const ClientSlot& client, uint64_t now,
-                                    uint64_t minimum_deadline_ms = 0);
+  void begin_master_recovery_locked(const ClientSlot& client, uint64_t now);
   uint32_t quarantine_client_locked(ClientSlot& client, const char* reason,
                                     uint64_t now);
   void clear_client_quarantine_locked(ClientSlot& client);
@@ -108,8 +96,6 @@ class ClientCoordinator {
       dtu::ProxyTransactionTarget* targets, size_t target_count,
       uint64_t sequence, uint64_t generation, uint32_t timeout_ms,
       uint32_t attempts);
-  bool cache_io_active_locked() const;
-  bool client_scan_freeze_active_locked() const;
   void broadcast_roles_snapshot();
   bool sync_cache_to_socket(int sock, uint64_t connection_epoch);
   bool send_message(int sock, dtu::MessageType type, uint64_t sequence,
@@ -129,7 +115,7 @@ class ClientCoordinator {
   uint64_t session_id_ = 0;
   uint64_t sequence_number_ = 0;
   uint64_t cache_generation_ = 0;
-  uint64_t last_roaming_freeze_log_ms_ = 0;
+  uint64_t last_resync_freeze_log_ms_ = 0;
   uint64_t last_network_transition_freeze_log_ms_ = 0;
   uint64_t last_commit_recovery_freeze_log_ms_ = 0;
   dtu::ProxyNetworkTransition network_transition_;
@@ -140,7 +126,6 @@ class ClientCoordinator {
   uint8_t connection_task_count_ = 0;
   dtu::ProxyResyncQueue<app_config::kResyncQueueDepth> resync_queue_;
   uint64_t next_connection_epoch_ = 0;
-  bool resync_worker_active_ = false;
   dtu::ProxyDynamicPublishCadence<app_config::kMaxLearnedMasterRequests>
       dynamic_publish_cadence_;
   uint8_t active_master_request_[dtu::kModbusRequestLength] = {};

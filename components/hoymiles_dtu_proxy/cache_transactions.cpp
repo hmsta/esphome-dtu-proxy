@@ -57,14 +57,11 @@ bool ClientCoordinator::commit_meter_sample(const dtu::ModbusRequest& parsed_req
   }
   const bool transition_timed_out =
       dtu::proxy_expire_network_transition(network_transition_, now);
-  const size_t expired_roaming = expire_roaming_grace_locked(now);
   if (dtu::proxy_network_transition_active(network_transition_, now)) {
-    if (expired_roaming > 0) elect_master_locked();
     const bool should_log = last_network_transition_freeze_log_ms_ == 0 ||
                             now - last_network_transition_freeze_log_ms_ >= 10000;
     if (should_log) last_network_transition_freeze_log_ms_ = now;
     xSemaphoreGive(sem(mutex_));
-    if (expired_roaming > 0) broadcast_roles_snapshot();
     if (should_log) {
       g_events.add("info", "cache", "freeze cache commit during proxy network transition");
     }
@@ -92,25 +89,16 @@ bool ClientCoordinator::commit_meter_sample(const dtu::ModbusRequest& parsed_req
     g_events.add("warn", "network", "proxy network transition grace expired");
   }
 
-  const dtu::ProxyCommitGateResult gate = dtu::proxy_cache_commit_gate(clients_, now);
+  const dtu::ProxyCommitGateResult gate = dtu::proxy_cache_commit_gate(clients_);
   if (gate.gate != dtu::ProxyCommitGate::READY) {
     const bool should_log =
-        last_roaming_freeze_log_ms_ == 0 || now - last_roaming_freeze_log_ms_ >= 10000;
-    if (should_log) last_roaming_freeze_log_ms_ = now;
+        last_resync_freeze_log_ms_ == 0 || now - last_resync_freeze_log_ms_ >= 10000;
+    if (should_log) last_resync_freeze_log_ms_ = now;
     xSemaphoreGive(sem(mutex_));
     for (int sock : expired_sockets) shutdown(sock, SHUT_RDWR);
     if (should_log) {
-      if (gate.gate == dtu::ProxyCommitGate::FREEZE_CLIENT_SCAN) {
-        g_events.addf("info", "cache", "freeze cache commit while client %s scans",
-                      gate.gateway_id);
-      } else if (gate.gate == dtu::ProxyCommitGate::FREEZE_ROAMING_CLIENT) {
-        g_events.addf("info", "cache",
-                      "freeze cache commit while roaming client %s is connected or master",
-                      gate.gateway_id);
-      } else {
-        g_events.addf("info", "cache", "freeze cache commit while client %s resyncs",
-                      gate.gateway_id);
-      }
+      g_events.addf("info", "cache", "freeze cache commit while client %s resyncs",
+                    gate.gateway_id);
     }
     return false;
   }
@@ -272,11 +260,11 @@ bool ClientCoordinator::commit_meter_sample(const dtu::ModbusRequest& parsed_req
     }
     if (prepare_status == dtu::ProxyWaitStatus::FAILED) {
       shutdown_count = dtu::proxy_apply_prepare_failure(
-          clients_, targets, target_count, now_ms(), shutdown_sockets, app_config::kMaxClients);
+          clients_, targets, target_count, shutdown_sockets, app_config::kMaxClients);
       elect_master_locked();
     } else if (prepare_status == dtu::ProxyWaitStatus::WAITING) {
       shutdown_count = dtu::proxy_apply_prepare_timeout(
-          clients_, targets, target_count, now_ms(), shutdown_sockets, app_config::kMaxClients);
+          clients_, targets, target_count, shutdown_sockets, app_config::kMaxClients);
       elect_master_locked();
     } else {
       dtu::proxy_clear_successful_transaction(clients_, targets, target_count);
@@ -389,7 +377,7 @@ bool ClientCoordinator::commit_meter_sample(const dtu::ModbusRequest& parsed_req
     }
     last_commit_recovery_freeze_log_ms_ = 0;
     const size_t shutdown_count = dtu::proxy_apply_selective_commit_result(
-        clients_, master_targets, master_target_count, now_ms(),
+        clients_, master_targets, master_target_count,
         shutdown_sockets, app_config::kMaxClients);
     dtu::proxy_clear_successful_transaction(clients_, slave_targets,
                                             slave_target_count);
@@ -474,7 +462,7 @@ bool ClientCoordinator::commit_meter_sample(const dtu::ModbusRequest& parsed_req
       }
     }
     shutdown_count = dtu::proxy_apply_selective_commit_result(
-        clients_, &slave_targets[i], 1, now_ms(), shutdown_sockets, 1);
+        clients_, &slave_targets[i], 1, shutdown_sockets, 1);
     xSemaphoreGive(sem(mutex_));
 
     for (size_t j = 0; j < shutdown_count; ++j) {
